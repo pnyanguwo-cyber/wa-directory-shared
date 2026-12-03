@@ -19,24 +19,24 @@ let outboundLogger = null;
 function setOutboundLogger(logger) {
     outboundLogger = logger;
 }
-function transcript(to, kind, body) {
+function transcript(to, kind, body, result) {
     if (!outboundLogger || !to)
         return;
     try {
-        outboundLogger(to, kind, body);
+        outboundLogger(to, kind, body, result ? { wamid: result.id, status: result.ok ? 'sent' : 'failed' } : undefined);
     }
     catch {
         // Transcript logging must never break a send.
     }
 }
-async function postToWhatsApp(phoneNumberId, accessToken, payload) {
+async function postToWhatsAppResult(phoneNumberId, accessToken, payload) {
     try {
         // Test mode: log instead of sending so message-flow changes can be
         // validated end-to-end without delivering anything to real users.
         if (process.env.WHATSAPP_DRY_RUN === '1') {
             const p = payload;
             console.log(`[whatsapp][dry-run] to=${p.to ?? '(n/a)'}\n${p.text?.body ?? JSON.stringify(payload)}`);
-            return true;
+            return { ok: true };
         }
         const res = await fetch(`${WHATSAPP_API}/${phoneNumberId}/messages`, {
             method: 'POST',
@@ -49,14 +49,27 @@ async function postToWhatsApp(phoneNumberId, accessToken, payload) {
         if (!res.ok) {
             const err = await res.text();
             console.error('[whatsapp] Send failed:', err);
-            return false;
+            return { ok: false };
         }
-        return true;
+        // The message id is what delivery receipts quote back, so it is the only
+        // way to light that exact message's delivered/read ticks later.
+        let id;
+        try {
+            const json = (await res.json());
+            id = json.messages?.[0]?.id;
+        }
+        catch {
+            // Body was not JSON; the send still succeeded.
+        }
+        return { ok: true, id };
     }
     catch (err) {
         console.error('[whatsapp] Network error:', err);
-        return false;
+        return { ok: false };
     }
+}
+async function postToWhatsApp(phoneNumberId, accessToken, payload) {
+    return (await postToWhatsAppResult(phoneNumberId, accessToken, payload)).ok;
 }
 async function sendWhatsAppMessage(to, message, replyTo) {
     const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
@@ -65,14 +78,16 @@ async function sendWhatsAppMessage(to, message, replyTo) {
         console.warn('[whatsapp] Missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN');
         return false;
     }
-    transcript(to, 'text', message);
-    return postToWhatsApp(phoneNumberId, accessToken, {
+    const res = await postToWhatsAppResult(phoneNumberId, accessToken, {
         messaging_product: 'whatsapp',
         to,
         type: 'text',
         text: { body: message },
         ...(replyTo ? { context: { message_id: replyTo } } : {}),
     });
+    // Logged after the send so the row carries the wamid receipts quote back.
+    transcript(to, 'text', message, res);
+    return res.ok;
 }
 // Mark an inbound message as read (blue ticks), optionally lighting the
 // composing indicator for ~30s or until the next outgoing message. Pure
@@ -108,7 +123,6 @@ async function markRead(messageId, typing = false) {
 // phone's location button. Falls back to a plain-text ask when the
 // business account doesn't support the template type.
 async function sendLocationRequest(to, body) {
-    transcript(to, 'location_req', body);
     const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
     const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
     if (!phoneNumberId || !accessToken) {
@@ -120,7 +134,7 @@ async function sendLocationRequest(to, body) {
         console.log(`[whatsapp][dry-run][location_request] to=${to}\n${cleanBody}`);
         return;
     }
-    const ok = await postToWhatsApp(phoneNumberId, accessToken, {
+    const first = await postToWhatsAppResult(phoneNumberId, accessToken, {
         messaging_product: 'whatsapp',
         to,
         type: 'interactive',
@@ -130,14 +144,17 @@ async function sendLocationRequest(to, body) {
             action: { name: 'send_location' },
         },
     });
-    if (!ok) {
-        await postToWhatsApp(phoneNumberId, accessToken, {
+    if (!first.ok) {
+        const fallback = await postToWhatsAppResult(phoneNumberId, accessToken, {
             messaging_product: 'whatsapp',
             to,
             type: 'text',
             text: { body: `${cleanBody}\n\n(Please send your location, or type your town - e.g. *harare*.)` },
         });
+        transcript(to, 'location_req', body, fallback);
+        return;
     }
+    transcript(to, 'location_req', body, first);
 }
 // vCard contact-card handoff (WhatsApp native "contacts" message). Used at
 // need close so buyer and winning supplier can save each other with one tap.
@@ -209,13 +226,13 @@ async function postInteractive(to, kind, interactive, bodyForLog, summaryForLog,
     const accessToken = process.env.WHATSAPP_ACCESS_TOKEN;
     if (!phoneNumberId || !accessToken) {
         console.warn('[whatsapp] Missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN');
-        return false;
+        return { ok: false };
     }
     if (process.env.WHATSAPP_DRY_RUN === '1') {
         console.log(`[whatsapp][dry-run][${kind}] to=${to} (${summaryForLog})\n${bodyForLog}`);
-        return true;
+        return { ok: true };
     }
-    return postToWhatsApp(phoneNumberId, accessToken, {
+    return postToWhatsAppResult(phoneNumberId, accessToken, {
         messaging_product: 'whatsapp',
         to,
         type: 'interactive',
@@ -236,12 +253,11 @@ async function sendCtaUrl(to, body, displayText, url) {
         return;
     }
     const cleanBody = clip(body, 1024);
-    transcript(to, 'cta', `${cleanBody}\n→ ${url}`);
     if (process.env.WHATSAPP_DRY_RUN === '1') {
         console.log(`[whatsapp][dry-run][cta_url] to=${to} [${clip(displayText, 25)}] → ${url}\n${cleanBody}`);
         return;
     }
-    const ok = await postToWhatsApp(phoneNumberId, accessToken, {
+    const first = await postToWhatsAppResult(phoneNumberId, accessToken, {
         messaging_product: 'whatsapp',
         to,
         type: 'interactive',
@@ -254,14 +270,17 @@ async function sendCtaUrl(to, body, displayText, url) {
             },
         },
     });
-    if (!ok) {
-        await postToWhatsApp(phoneNumberId, accessToken, {
+    if (!first.ok) {
+        const fallback = await postToWhatsAppResult(phoneNumberId, accessToken, {
             messaging_product: 'whatsapp',
             to,
             type: 'text',
             text: { body: `${cleanBody}\n\n💬 ${url}` },
         });
+        transcript(to, 'cta', `${cleanBody}\n→ ${url}`, fallback);
+        return;
     }
+    transcript(to, 'cta', `${cleanBody}\n→ ${url}`, first);
 }
 /** List message: a body plus a button that opens tappable rows. */
 async function sendInteractiveList(to, body, rows, buttonLabel = 'Choose a business', replyTo) {
@@ -270,14 +289,14 @@ async function sendInteractiveList(to, body, rows, buttonLabel = 'Choose a busin
         title: clip(r.title, 24),
         description: r.description ? clip(r.description, 72) : undefined,
     }));
-    transcript(to, 'list', `${body}\n↳ rows: ${safeRows.map(r => r.title).join(' | ')}`);
-    await postInteractive(to, 'list', {
+    const res = await postInteractive(to, 'list', {
         body: { text: bodyText(body) },
         action: {
             button: clip(buttonLabel, 20),
             sections: [{ title: clip('Options', 24), rows: safeRows }],
         },
     }, bodyText(body), `${safeRows.length} rows: ${safeRows.map(r => `${r.id}: ${r.title}${r.description ? ` (${r.description})` : ''}`).join(' | ')}`, replyTo);
+    transcript(to, 'list', `${body}\n↳ rows: ${safeRows.map(r => r.title).join(' | ')}`, res);
 }
 /** Button message: a body with up to three quick-reply buttons. */
 async function sendInteractiveButtons(to, body, buttons, replyTo) {
@@ -289,11 +308,11 @@ async function sendInteractiveButtons(to, body, buttons, replyTo) {
         await sendWhatsAppMessage(to, clip(body, 4096));
         return;
     }
-    transcript(to, 'buttons', `${body}\n[${safeButtons.map(b => b.reply.title).join(' | ')}]`);
-    await postInteractive(to, 'button', {
+    const res = await postInteractive(to, 'button', {
         body: { text: bodyText(body) },
         action: { buttons: safeButtons },
     }, bodyText(body), safeButtons.map(b => b.reply.id).join(','), replyTo);
+    transcript(to, 'buttons', `${body}\n[${safeButtons.map(b => b.reply.title).join(' | ')}]`, res);
 }
 /**
  * Product card: image + body + quick-reply buttons in ONE interactive
@@ -310,7 +329,6 @@ async function sendInteractiveImageCard(to, body, imageUrl, buttons) {
         return;
     }
     const cleanBody = bodyText(body);
-    transcript(to, 'buttons', `${cleanBody}\n[${safeButtons.map(b => b.reply.title).join(' | ')}]`);
     const card = {
         type: 'button',
         ...(imageUrl ? { header: { type: 'image', image: { link: imageUrl } } } : {}),
@@ -327,13 +345,15 @@ async function sendInteractiveImageCard(to, body, imageUrl, buttons) {
         console.log(`[whatsapp][dry-run][image-card] to=${to} img=${imageUrl ? 'yes' : 'no'} (${safeButtons.map(b => b.reply.id).join(',')})\n${cleanBody}`);
         return;
     }
-    const ok = await postToWhatsApp(phoneNumberId, accessToken, {
+    const res = await postToWhatsAppResult(phoneNumberId, accessToken, {
         messaging_product: 'whatsapp',
         to,
         type: 'interactive',
         interactive: card,
     });
-    if (!ok) {
+    if (res.ok)
+        transcript(to, 'buttons', `${cleanBody}\n[${safeButtons.map(b => b.reply.title).join(' | ')}]`, res);
+    if (!res.ok) {
         if (imageUrl) {
             await sendImageWithFallback(to, imageUrl, cleanBody);
             await sendInteractiveButtons(to, 'Options', buttons);
@@ -350,8 +370,7 @@ async function sendWhatsAppTemplate(to, templateName, params = [], language = 'e
         console.warn('[whatsapp] Missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN');
         return false;
     }
-    transcript(to, 'template', [templateName, ...params].join(' | '));
-    return postToWhatsApp(phoneNumberId, accessToken, {
+    const res = await postToWhatsAppResult(phoneNumberId, accessToken, {
         messaging_product: 'whatsapp',
         to,
         type: 'template',
@@ -363,6 +382,8 @@ async function sendWhatsAppTemplate(to, templateName, params = [], language = 'e
                 : undefined,
         },
     });
+    transcript(to, 'template', [templateName, ...params].join(' | '), res);
+    return res.ok;
 }
 /** Document message (CSV exports etc.): upload the file to Meta's media API,
  * then reference it by media id. Dry-run logs instead of uploading. */
@@ -373,7 +394,6 @@ async function sendWhatsAppDocument(to, filename, mime, content) {
         console.warn('[whatsapp] Missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN');
         return false;
     }
-    transcript(to, 'document', `${filename} (${mime})`);
     if (process.env.WHATSAPP_DRY_RUN === '1') {
         console.log(`[whatsapp][dry-run][document] to=${to} ${filename} (${mime}, ${content.length} bytes)`);
         return true;
@@ -397,12 +417,14 @@ async function sendWhatsAppDocument(to, filename, mime, content) {
             console.error('[whatsapp] Media upload returned no id');
             return false;
         }
-        return await postToWhatsApp(phoneNumberId, accessToken, {
+        const res = await postToWhatsAppResult(phoneNumberId, accessToken, {
             messaging_product: 'whatsapp',
             to,
             type: 'document',
             document: { id, filename },
         });
+        transcript(to, 'document', `${filename} (${mime})`, res);
+        return res.ok;
     }
     catch (err) {
         console.error('[whatsapp] Document send error:', err);
@@ -421,18 +443,19 @@ async function sendWhatsAppImage(to, imageUrl, caption, replyTo) {
         console.warn('[whatsapp] Missing WHATSAPP_PHONE_NUMBER_ID or WHATSAPP_ACCESS_TOKEN');
         return false;
     }
-    transcript(to, 'image', caption || imageUrl);
     if (process.env.WHATSAPP_DRY_RUN === '1') {
         console.log(`[whatsapp][dry-run][image] to=${to} ${imageUrl}\n${caption}`);
         return true;
     }
-    return postToWhatsApp(phoneNumberId, accessToken, {
+    const res = await postToWhatsAppResult(phoneNumberId, accessToken, {
         messaging_product: 'whatsapp',
         to,
         type: 'image',
         image: { link: imageUrl, caption: clip(caption, 1024) },
         ...(replyTo ? { context: { message_id: replyTo } } : {}),
     });
+    transcript(to, 'image', caption || imageUrl, res);
+    return res.ok;
 }
 /**
  * Sends an image message, falling back to a plain text message when the

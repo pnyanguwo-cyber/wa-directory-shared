@@ -1,5 +1,15 @@
-type OutboundLogger = (to: string, kind: string, body: string) => void;
+export interface OutboundDelivery {
+    /** Meta's per-message id; delivery receipts quote it back. */
+    wamid?: string;
+    status?: 'sent' | 'failed';
+}
+type OutboundLogger = (to: string, kind: string, body: string, delivery?: OutboundDelivery) => void;
 export declare function setOutboundLogger(logger: OutboundLogger | null): void;
+export interface SendResult {
+    ok: boolean;
+    /** Meta's per-message id (wamid); delivery receipts quote it back. */
+    id?: string;
+}
 export declare function sendWhatsAppMessage(to: string, message: string, replyTo?: string): Promise<boolean>;
 export declare function markRead(messageId: string, typing?: boolean): Promise<void>;
 export declare function sendLocationRequest(to: string, body: string): Promise<void>;

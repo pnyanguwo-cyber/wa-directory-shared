@@ -6,15 +6,33 @@ import { getSupabase } from './supabase-server.js'
 // cron). bot_searches: one row per user search — the admin "demand radar".
 // Both fail open: logging must never break or delay a bot reply.
 
-export async function logBotMessage(phone: string, dir: 'in' | 'out', kind: string, body: string) {
+export async function logBotMessage(
+  phone: string,
+  dir: 'in' | 'out',
+  kind: string,
+  body: string,
+  /** WhatsApp message id + starting receipt state, when the send returned one. */
+  delivery?: { wamid?: string; status?: 'sent' | 'delivered' | 'read' | 'failed' }
+) {
   if (!phone) return
+  const row: Record<string, unknown> = {
+    phone,
+    dir,
+    kind: kind.slice(0, 20) || 'text',
+    body: (body || '').slice(0, 3500),
+  }
+  // The wamid is what delivery receipts quote back, so the admin chat can
+  // tick this exact message (sent → delivered → read).
+  if (delivery?.wamid) row.wamid = delivery.wamid
+  if (delivery?.status) row.delivery_status = delivery.status
   try {
-    await getSupabase().from('bot_messages').insert({
-      phone,
-      dir,
-      kind: kind.slice(0, 20) || 'text',
-      body: (body || '').slice(0, 3500),
-    })
+    const { error } = await getSupabase().from('bot_messages').insert(row)
+    // Migration 048 not applied yet: keep the transcript, drop the tick data.
+    if (error && (row.wamid || row.delivery_status)) {
+      delete row.wamid
+      delete row.delivery_status
+      await getSupabase().from('bot_messages').insert(row)
+    }
   } catch {
     // best-effort
   }
