@@ -29,6 +29,7 @@ const whatsapp_js_1 = require("./whatsapp.js");
 const bot_state_js_1 = require("./bot-state.js");
 const ai_registration_js_1 = require("./ai-registration.js");
 const categories_js_1 = require("../data/categories.js");
+const gemini_js_1 = require("./gemini.js");
 const listing_create_js_1 = require("./listing-create.js");
 const admin_notice_js_1 = require("./admin-notice.js");
 const approved_data_js_1 = require("./approved-data.js");
@@ -673,74 +674,102 @@ function getPromptForField(field) {
 }
 async function handleFieldCollection(phone, text, context) {
     const fields = context.fields || {};
-    const missing = context.missing || [];
+    let missing = [...(context.missing || [])];
     const index = context.currentMissingIndex || 0;
-    const currentFieldKey = missing[index];
-    // "Name: X" is a correction while questions are still being asked, unless
-    // the label is the question on screen — then it is simply the answer.
-    const typedEdit = parseListingEdit(text);
-    if (typedEdit && typedEdit.fieldKey !== currentFieldKey) {
-        const saved = await saveListingEdit(phone, context, typedEdit);
-        if (!saved)
-            return;
-        const appliedEdit = { ...typedEdit, value: saved.value };
-        await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, editConfirmation(appliedEdit, getPromptForField(currentFieldKey || '')));
-        return;
+    // If the user typed a passage (or several details at once), let Gemini
+    // extract every field it can find so the asked question can be skipped.
+    let usedExtraction = false;
+    const looksLikePassage = text.includes(',') || text.includes('\n') || text.trim().length > 50;
+    if ((0, gemini_js_1.hasGeminiKey)() && looksLikePassage) {
+        const extracted = await (0, gemini_js_1.extractRegistrationEntities)(text, CATEGORY_NAMES);
+        if (extracted) {
+            for (const key of ['business_name', 'category', 'city', 'area', 'description', 'website', 'address', 'email']) {
+                const val = extracted[key];
+                if (typeof val === 'string' && val.trim() && !fields?.[key]?.value) {
+                    setFieldValue(fields, key, key === 'category' ? ((0, categories_js_1.matchCategory)(val) || val) : val.trim());
+                }
+            }
+            // A number in the message text never becomes the WhatsApp number.
+            if (!fields?.phone?.value)
+                setFieldValue(fields, 'phone', phone);
+            missing = REQUIRED_FIELDS.filter(k => !fields?.[k]?.value);
+            usedExtraction = true;
+        }
     }
-    if (currentFieldKey) {
-        if (currentFieldKey === 'phone' && (0, phone_js_1.classifyPhone)(text) === 'nonzw') {
-            const guardedSaved = await (0, bot_state_js_1.setConversationState)(phone, 'REGISTRATION_COLLECTING_FIELDS', { ...context, pendingPhone: text });
-            if (!guardedSaved) {
-                await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, '⚠️ Something went wrong saving your answer. Please send your phone number again.');
+    // Capture an email if the owner slipped one into their answer, even when
+    // it isn't the field being asked for.
+    const emailMatch = text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+    if (emailMatch && !fields?.email?.value) {
+        setFieldValue(fields, 'email', emailMatch[0]);
+    }
+    if (!usedExtraction) {
+        const currentFieldKey = missing[index];
+        // "Name: X" is a correction while questions are still being asked, unless
+        // the label is the question on screen — then it is simply the answer.
+        const typedEdit = parseListingEdit(text);
+        if (typedEdit && typedEdit.fieldKey !== currentFieldKey) {
+            const saved = await saveListingEdit(phone, context, typedEdit);
+            if (!saved)
+                return;
+            const appliedEdit = { ...typedEdit, value: saved.value };
+            await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, editConfirmation(appliedEdit, getPromptForField(currentFieldKey || '')));
+            return;
+        }
+        if (currentFieldKey) {
+            if (currentFieldKey === 'phone' && (0, phone_js_1.classifyPhone)(text) === 'nonzw') {
+                const guardedSaved = await (0, bot_state_js_1.setConversationState)(phone, 'REGISTRATION_COLLECTING_FIELDS', { ...context, pendingPhone: text });
+                if (!guardedSaved) {
+                    await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, '⚠️ Something went wrong saving your answer. Please send your phone number again.');
+                    return;
+                }
+                (0, onboarding_log_js_1.logOnboarding)('registration_nonzw_phone_flagged', { phone: (0, onboarding_log_js_1.maskPhone)(phone) });
+                await (0, whatsapp_js_1.sendInteractiveButtons)(phone, `⚠️ *The number ${text} doesn't look like a Zimbabwean number.*\n\nHow would you like to continue? Our team can also add it to your listing by hand.`, [
+                    { id: exports.REGISTRATION_BUTTONS.askAdminPermission, title: '✅ Ask admin for help' },
+                    { id: exports.REGISTRATION_BUTTONS.changePhone, title: '🔁 Use a different number' },
+                    { id: exports.REGISTRATION_BUTTONS.talkAdmin, title: '💬 Talk to our team' },
+                ]);
                 return;
             }
-            (0, onboarding_log_js_1.logOnboarding)('registration_nonzw_phone_flagged', { phone: (0, onboarding_log_js_1.maskPhone)(phone) });
-            await (0, whatsapp_js_1.sendInteractiveButtons)(phone, `⚠️ *The number ${text} doesn't look like a Zimbabwean number.*\n\nHow would you like to continue? Our team can also add it to your listing by hand.`, [
-                { id: exports.REGISTRATION_BUTTONS.askAdminPermission, title: '✅ Ask admin for help' },
-                { id: exports.REGISTRATION_BUTTONS.changePhone, title: '🔁 Use a different number' },
-                { id: exports.REGISTRATION_BUTTONS.talkAdmin, title: '💬 Talk to our team' },
-            ]);
-            return;
-        }
-        // A category is applied only when the words are unambiguous (exact, a
-        // one-letter typo, or the same words with filler removed). Otherwise the
-        // owner's wording is kept and a request goes to the admin - the listing is
-        // never filed under a guess without a human seeing it.
-        let answer = text;
-        let categoryNote = '';
-        if (currentFieldKey === 'category') {
-            const decision = (0, category_match_js_1.categoryDecision)(text, await (0, approved_data_js_1.getApprovedCategories)());
-            answer = decision.category;
-            if (decision.applied === 'unresolved') {
-                setFieldValue(fields, 'requested_category', decision.requested);
-                categoryNote = `📝 Noted: *${decision.requested}* is not a category yet - I've sent it to our team, who will confirm it.`;
+            // A category is applied only when the words are unambiguous (exact, a
+            // one-letter typo, or the same words with filler removed). Otherwise the
+            // owner's wording is kept and a request goes to the admin - the listing is
+            // never filed under a guess without a human seeing it.
+            let answer = text;
+            let categoryNote = '';
+            if (currentFieldKey === 'category') {
+                const decision = (0, category_match_js_1.categoryDecision)(text, await (0, approved_data_js_1.getApprovedCategories)());
+                answer = decision.category;
+                if (decision.applied === 'unresolved') {
+                    setFieldValue(fields, 'requested_category', decision.requested);
+                    categoryNote = `📝 Noted: *${decision.requested}* is not a category yet - I've sent it to our team, who will confirm it.`;
+                }
             }
-        }
-        if (currentFieldKey === 'city') {
-            const resolved = await resolveCityInput(text);
-            if (!resolved) {
-                await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, `⚠️ I didn't recognise "${text.trim().slice(0, 60)}" as a city or town.\n\nReply with your city or town, e.g. *Harare*, *Bulawayo*, *Chinhoyi*.`);
-                return;
+            if (currentFieldKey === 'city') {
+                const resolved = await resolveCityInput(text);
+                if (!resolved) {
+                    await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, `⚠️ I didn't recognise "${text.trim().slice(0, 60)}" as a city or town.\n\nReply with your city or town, e.g. *Harare*, *Bulawayo*, *Chinhoyi*.`);
+                    return;
+                }
+                answer = resolved;
             }
-            answer = resolved;
+            setFieldValue(fields, currentFieldKey, answer);
+            if (categoryNote)
+                await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, categoryNote);
         }
-        setFieldValue(fields, currentFieldKey, answer);
-        if (categoryNote)
-            await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, categoryNote);
     }
-    const nextIndex = index + 1;
-    if (nextIndex < missing.length) {
+    const nextMissingIndex = usedExtraction ? 0 : index + 1;
+    if (nextMissingIndex < missing.length) {
         const advancedSaved = await (0, bot_state_js_1.setConversationState)(phone, 'REGISTRATION_COLLECTING_FIELDS', {
             ...context,
             fields,
             missing,
-            currentMissingIndex: nextIndex,
+            currentMissingIndex: nextMissingIndex,
         });
         if (!advancedSaved) {
             await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, '⚠️ Something went wrong saving your answer. Please send it again.');
             return;
         }
-        await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, `✅ Saved.\n\n${getPromptForField(missing[nextIndex])}\n\n(${nextIndex + 1}/${missing.length})`);
+        await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, `✅ Saved.\n\n${getPromptForField(missing[nextMissingIndex])}\n\n(${nextMissingIndex + 1}/${missing.length})`);
         return;
     }
     // All required fields collected — collect the optional details next.

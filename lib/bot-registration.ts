@@ -27,6 +27,7 @@ import {
 } from './bot-state.js'
 import { analyseBusinessMaterial, RegistrationFields } from './ai-registration.js'
 import { categories, matchCategory } from '../data/categories.js'
+import { extractRegistrationEntities, hasGeminiKey } from './gemini.js'
 import { createListing, autoRequestUnapprovedFeatures, adminRequestNotice } from './listing-create.js'
 import { sendAdminNotice, pendingVerificationButtons, reviewRequestButtons, submissionNoticeBody } from './admin-notice.js'
 import { getApprovedCategories } from './approved-data.js'
@@ -777,80 +778,108 @@ function getPromptForField(field: string): string {
 
 async function handleFieldCollection(phone: string, text: string, context: any) {
   const fields = context.fields || {}
-  const missing: string[] = context.missing || []
+  let missing: string[] = [...(context.missing || [])]
   const index = context.currentMissingIndex || 0
 
-  const currentFieldKey = missing[index]
-
-  // "Name: X" is a correction while questions are still being asked, unless
-  // the label is the question on screen — then it is simply the answer.
-  const typedEdit = parseListingEdit(text)
-  if (typedEdit && typedEdit.fieldKey !== currentFieldKey) {
-    const saved = await saveListingEdit(phone, context, typedEdit)
-    if (!saved) return
-    const appliedEdit = { ...typedEdit, value: saved.value }
-    await sendWhatsAppMessage(
-      phone,
-      editConfirmation(appliedEdit, getPromptForField(currentFieldKey || ''))
-    )
-    return
+  // If the user typed a passage (or several details at once), let Gemini
+  // extract every field it can find so the asked question can be skipped.
+  let usedExtraction = false
+  const looksLikePassage = text.includes(',') || text.includes('\n') || text.trim().length > 50
+  if (hasGeminiKey() && looksLikePassage) {
+    const extracted = await extractRegistrationEntities(text, CATEGORY_NAMES)
+    if (extracted) {
+      for (const key of ['business_name', 'category', 'city', 'area', 'description', 'website', 'address', 'email'] as const) {
+        const val = (extracted as Record<string, string>)[key]
+        if (typeof val === 'string' && val.trim() && !fields?.[key]?.value) {
+          setFieldValue(fields, key, key === 'category' ? (matchCategory(val) || val) : val.trim())
+        }
+      }
+      // A number in the message text never becomes the WhatsApp number.
+      if (!fields?.phone?.value) setFieldValue(fields, 'phone', phone)
+      missing = (REQUIRED_FIELDS as readonly string[]).filter(k => !fields?.[k]?.value) as string[]
+      usedExtraction = true
+    }
   }
 
-  if (currentFieldKey) {
-    if (currentFieldKey === 'phone' && classifyPhone(text) === 'nonzw') {
-      const guardedSaved = await setConversationState(phone, 'REGISTRATION_COLLECTING_FIELDS', { ...context, pendingPhone: text })
-      if (!guardedSaved) {
-        await sendWhatsAppMessage(phone, '⚠️ Something went wrong saving your answer. Please send your phone number again.')
-        return
-      }
-      logOnboarding('registration_nonzw_phone_flagged', { phone: maskPhone(phone) })
-      await sendInteractiveButtons(
+  // Capture an email if the owner slipped one into their answer, even when
+  // it isn't the field being asked for.
+  const emailMatch = text.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)
+  if (emailMatch && !fields?.email?.value) {
+    setFieldValue(fields, 'email', emailMatch[0])
+  }
+
+  if (!usedExtraction) {
+    const currentFieldKey = missing[index]
+    // "Name: X" is a correction while questions are still being asked, unless
+    // the label is the question on screen — then it is simply the answer.
+    const typedEdit = parseListingEdit(text)
+    if (typedEdit && typedEdit.fieldKey !== currentFieldKey) {
+      const saved = await saveListingEdit(phone, context, typedEdit)
+      if (!saved) return
+      const appliedEdit = { ...typedEdit, value: saved.value }
+      await sendWhatsAppMessage(
         phone,
-        `⚠️ *The number ${text} doesn't look like a Zimbabwean number.*\n\nHow would you like to continue? Our team can also add it to your listing by hand.`,
-        [
-          { id: REGISTRATION_BUTTONS.askAdminPermission, title: '✅ Ask admin for help' },
-          { id: REGISTRATION_BUTTONS.changePhone, title: '🔁 Use a different number' },
-          { id: REGISTRATION_BUTTONS.talkAdmin, title: '💬 Talk to our team' },
-        ]
+        editConfirmation(appliedEdit, getPromptForField(currentFieldKey || ''))
       )
       return
     }
-    // A category is applied only when the words are unambiguous (exact, a
-    // one-letter typo, or the same words with filler removed). Otherwise the
-    // owner's wording is kept and a request goes to the admin - the listing is
-    // never filed under a guess without a human seeing it.
-    let answer = text
-    let categoryNote = ''
-    if (currentFieldKey === 'category') {
-      const decision = categoryDecision(text, await getApprovedCategories())
-      answer = decision.category
-      if (decision.applied === 'unresolved') {
-        setFieldValue(fields, 'requested_category', decision.requested)
-        categoryNote = `📝 Noted: *${decision.requested}* is not a category yet - I've sent it to our team, who will confirm it.`
-      }
-    }
-    if (currentFieldKey === 'city') {
-      const resolved = await resolveCityInput(text)
-      if (!resolved) {
-        await sendWhatsAppMessage(
+
+    if (currentFieldKey) {
+      if (currentFieldKey === 'phone' && classifyPhone(text) === 'nonzw') {
+        const guardedSaved = await setConversationState(phone, 'REGISTRATION_COLLECTING_FIELDS', { ...context, pendingPhone: text })
+        if (!guardedSaved) {
+          await sendWhatsAppMessage(phone, '⚠️ Something went wrong saving your answer. Please send your phone number again.')
+          return
+        }
+        logOnboarding('registration_nonzw_phone_flagged', { phone: maskPhone(phone) })
+        await sendInteractiveButtons(
           phone,
-          `⚠️ I didn't recognise "${text.trim().slice(0, 60)}" as a city or town.\n\nReply with your city or town, e.g. *Harare*, *Bulawayo*, *Chinhoyi*.`
+          `⚠️ *The number ${text} doesn't look like a Zimbabwean number.*\n\nHow would you like to continue? Our team can also add it to your listing by hand.`,
+          [
+            { id: REGISTRATION_BUTTONS.askAdminPermission, title: '✅ Ask admin for help' },
+            { id: REGISTRATION_BUTTONS.changePhone, title: '🔁 Use a different number' },
+            { id: REGISTRATION_BUTTONS.talkAdmin, title: '💬 Talk to our team' },
+          ]
         )
         return
       }
-      answer = resolved
+      // A category is applied only when the words are unambiguous (exact, a
+      // one-letter typo, or the same words with filler removed). Otherwise the
+      // owner's wording is kept and a request goes to the admin - the listing is
+      // never filed under a guess without a human seeing it.
+      let answer = text
+      let categoryNote = ''
+      if (currentFieldKey === 'category') {
+        const decision = categoryDecision(text, await getApprovedCategories())
+        answer = decision.category
+        if (decision.applied === 'unresolved') {
+          setFieldValue(fields, 'requested_category', decision.requested)
+          categoryNote = `📝 Noted: *${decision.requested}* is not a category yet - I've sent it to our team, who will confirm it.`
+        }
+      }
+      if (currentFieldKey === 'city') {
+        const resolved = await resolveCityInput(text)
+        if (!resolved) {
+          await sendWhatsAppMessage(
+            phone,
+            `⚠️ I didn't recognise "${text.trim().slice(0, 60)}" as a city or town.\n\nReply with your city or town, e.g. *Harare*, *Bulawayo*, *Chinhoyi*.`
+          )
+          return
+        }
+        answer = resolved
+      }
+      setFieldValue(fields, currentFieldKey, answer)
+      if (categoryNote) await sendWhatsAppMessage(phone, categoryNote)
     }
-    setFieldValue(fields, currentFieldKey, answer)
-    if (categoryNote) await sendWhatsAppMessage(phone, categoryNote)
   }
 
-  const nextIndex = index + 1
-  if (nextIndex < missing.length) {
+  const nextMissingIndex = usedExtraction ? 0 : index + 1
+  if (nextMissingIndex < missing.length) {
     const advancedSaved = await setConversationState(phone, 'REGISTRATION_COLLECTING_FIELDS', {
       ...context,
       fields,
       missing,
-      currentMissingIndex: nextIndex,
+      currentMissingIndex: nextMissingIndex,
     })
     if (!advancedSaved) {
       await sendWhatsAppMessage(phone, '⚠️ Something went wrong saving your answer. Please send it again.')
@@ -858,7 +887,7 @@ async function handleFieldCollection(phone: string, text: string, context: any) 
     }
     await sendWhatsAppMessage(
       phone,
-      `✅ Saved.\n\n${getPromptForField(missing[nextIndex])}\n\n(${nextIndex + 1}/${missing.length})`
+      `✅ Saved.\n\n${getPromptForField(missing[nextMissingIndex])}\n\n(${nextMissingIndex + 1}/${missing.length})`
     )
     return
   }
@@ -866,6 +895,7 @@ async function handleFieldCollection(phone: string, text: string, context: any) 
   // All required fields collected — collect the optional details next.
   await startOptionalCollection(phone, { ...context, fields, missing, currentMissingIndex: missing.length })
 }
+
 
 async function showFinalReview(phone: string, context: any) {
   const f = context.fields || {}

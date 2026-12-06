@@ -41,4 +41,5 @@ export declare function callGeminiJson(parts: GeminiPart[], options?: {
     timeoutMs?: number;
 }): Promise<unknown | null>;
 export declare function hasGeminiKey(): boolean;
+export declare function extractRegistrationEntities(text: string, categories: string[]): Promise<Record<string, string> | null>;
 //# sourceMappingURL=gemini.d.ts.map

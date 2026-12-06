@@ -4,8 +4,10 @@ exports.GEMINI_VISION_TIMEOUT = exports.GEMINI_TIMEOUT = exports.GEMINI_URL = ex
 exports.generateGeminiText = generateGeminiText;
 exports.callGeminiJson = callGeminiJson;
 exports.hasGeminiKey = hasGeminiKey;
+exports.extractRegistrationEntities = extractRegistrationEntities;
 const ai_budget_js_1 = require("./ai-budget.js");
 const ai_limit_js_1 = require("./ai-limit.js");
+const categories_js_1 = require("../data/categories.js");
 exports.GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 // Google caps each model's free-tier daily quota separately and retires models
 // without notice, so one exhausted or removed model must not take every AI
@@ -133,4 +135,48 @@ async function callGeminiJson(parts, options = {}) {
 }
 function hasGeminiKey() {
     return !!process.env.GEMINI_API_KEY;
+}
+async function extractRegistrationEntities(text, categories) {
+    if (!process.env.GEMINI_API_KEY || !text.trim())
+        return null;
+    const schema = {
+        type: 'OBJECT',
+        properties: {
+            business_name: { type: 'STRING' },
+            category: { type: 'STRING' },
+            city: { type: 'STRING' },
+            area: { type: 'STRING' },
+            phone: { type: 'STRING' },
+            description: { type: 'STRING' },
+            website: { type: 'STRING' },
+            address: { type: 'STRING' },
+            email: { type: 'STRING' },
+        },
+    };
+    const raw = await callGeminiJson([
+        {
+            text: `Extract business registration details from this WhatsApp message for a Zimbabwe business directory.\n` +
+                `Message: "${text}"\n` +
+                `Category must be one of: ${categories.slice(0, 60).join(', ')} (or empty if unclear).\n` +
+                `Return JSON with keys business_name, category, city, area, phone, description, website, address, email. ` +
+                `Use an empty string for anything not stated. Do not invent facts.`,
+        },
+    ], { schema, temperature: 0.1, maxOutputTokens: 400 });
+    if (!raw || typeof raw !== 'object')
+        return null;
+    const obj = raw;
+    const out = {};
+    for (const k of ['business_name', 'category', 'city', 'area', 'phone', 'description', 'website', 'address', 'email']) {
+        const v = obj[k];
+        if (typeof v === 'string' && v.trim())
+            out[k] = v.trim();
+    }
+    if (out.category) {
+        const mapped = (0, categories_js_1.matchCategory)(out.category);
+        if (mapped && mapped !== 'Other')
+            out.category = mapped;
+        else
+            delete out.category;
+    }
+    return Object.keys(out).length ? out : null;
 }

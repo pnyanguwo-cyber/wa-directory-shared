@@ -1,6 +1,7 @@
 import { getCached, setCached } from './ai-cache.js'
 import { checkAiBudget } from './ai-budget.js'
 import { markAiQuotaExhausted } from './ai-limit.js'
+import { matchCategory } from '../data/categories.js'
 
 export const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash'
 
@@ -162,4 +163,53 @@ export async function callGeminiJson(
 
 export function hasGeminiKey(): boolean {
   return !!process.env.GEMINI_API_KEY
+}
+export async function extractRegistrationEntities(
+  text: string,
+  categories: string[]
+): Promise<Record<string, string> | null> {
+  if (!process.env.GEMINI_API_KEY || !text.trim()) return null
+
+  const schema = {
+    type: 'OBJECT',
+    properties: {
+      business_name: { type: 'STRING' },
+      category: { type: 'STRING' },
+      city: { type: 'STRING' },
+      area: { type: 'STRING' },
+      phone: { type: 'STRING' },
+      description: { type: 'STRING' },
+      website: { type: 'STRING' },
+      address: { type: 'STRING' },
+      email: { type: 'STRING' },
+    },
+  }
+
+  const raw = await callGeminiJson(
+    [
+      {
+        text:
+          `Extract business registration details from this WhatsApp message for a Zimbabwe business directory.\n` +
+          `Message: "${text}"\n` +
+          `Category must be one of: ${categories.slice(0, 60).join(', ')} (or empty if unclear).\n` +
+          `Return JSON with keys business_name, category, city, area, phone, description, website, address, email. ` +
+          `Use an empty string for anything not stated. Do not invent facts.`,
+      },
+    ],
+    { schema, temperature: 0.1, maxOutputTokens: 400 }
+  )
+
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  const out: Record<string, string> = {}
+  for (const k of ['business_name', 'category', 'city', 'area', 'phone', 'description', 'website', 'address', 'email']) {
+    const v = obj[k]
+    if (typeof v === 'string' && v.trim()) out[k] = v.trim()
+  }
+  if (out.category) {
+    const mapped = matchCategory(out.category)
+    if (mapped && mapped !== 'Other') out.category = mapped
+    else delete out.category
+  }
+  return Object.keys(out).length ? out : null
 }
