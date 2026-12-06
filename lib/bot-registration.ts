@@ -974,6 +974,7 @@ async function submitRegistration(phone: string, context: any) {
     description: listingData.description || '',
     website: listingData.website || '',
     address: listingData.address || '',
+    email: listingData.email || '',
     voicePhone: listingData.calls || '',
     requestedCategory: listingData.requestedCategory || '',
     generateSite: !listingData.website,

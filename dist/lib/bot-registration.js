@@ -835,6 +835,7 @@ async function submitRegistration(phone, context) {
         description: listingData.description || '',
         website: listingData.website || '',
         address: listingData.address || '',
+        email: listingData.email || '',
         voicePhone: listingData.calls || '',
         requestedCategory: listingData.requestedCategory || '',
         generateSite: !listingData.website,

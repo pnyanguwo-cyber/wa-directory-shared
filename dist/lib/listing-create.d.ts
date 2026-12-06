@@ -17,6 +17,7 @@ export interface ListingInput {
     priceRange?: string;
     website?: string;
     address?: string;
+    email?: string;
     showLocation?: boolean;
     lat?: number;
     lng?: number;

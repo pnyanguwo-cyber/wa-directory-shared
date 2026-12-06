@@ -31,6 +31,7 @@ export interface ListingInput {
   priceRange?: string
   website?: string
   address?: string
+  email?: string
   showLocation?: boolean
   lat?: number
   lng?: number
@@ -82,13 +83,19 @@ export async function createListing(
     return { error: 'Select at least one category.' }
   }
 
-  if (!body.phone || typeof body.phone !== 'string') {
-    return { error: 'A WhatsApp phone number is required.' }
-  }
   const code = typeof body.countryCode === 'string' && body.countryCode.startsWith('+') ? body.countryCode : '+263'
-  const isVoice = body.phoneType === 'voice'
-  const fullPhone = isVoice ? normalizeVoicePhone(body.phone) : toFullPhone(code, body.phone)
-  if (fullPhone.length < (isVoice ? 3 : 10) || fullPhone.length > 15) {
+  const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : ''
+  const emailInput = typeof body.email === 'string' ? body.email.trim() : ''
+  if (!rawPhone && !body.voicePhone && !emailInput) {
+    return { error: 'A contact phone number or email is required.' }
+  }
+  const digits = rawPhone.replace(/\D/g, '')
+  const isMobileZw = code === '+263' && /^7\d{8}$/.test(digits.slice(-9))
+  const isVoice = body.phoneType === 'voice' || (rawPhone !== '' && code === '+263' && !isMobileZw) || rawPhone === ''
+  const fullPhone = rawPhone
+    ? (isVoice ? normalizeVoicePhone(rawPhone) : toFullPhone(code, rawPhone))
+    : (body.voicePhone ? normalizeVoicePhone(String(body.voicePhone).trim()) : '')
+  if (fullPhone && (fullPhone.length < (isVoice ? 3 : 10) || fullPhone.length > 15)) {
     return { error: 'That phone number looks invalid for the selected country code.' }
   }
 
@@ -221,6 +228,7 @@ export async function createListing(
         edit_token: editToken,
         generate_site: generateSite === true,
         site_contact_email: typeof body.siteContactEmail === 'string' && body.siteContactEmail.trim() ? body.siteContactEmail.trim() : '',
+        email: emailInput || (typeof body.siteContactEmail === 'string' ? body.siteContactEmail.trim() : ''),
         verified: false,
         rating: 0,
         review_count: 0,

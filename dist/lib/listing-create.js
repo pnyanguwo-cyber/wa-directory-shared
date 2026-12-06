@@ -24,13 +24,19 @@ async function createListing(body, adapters) {
         !body.categories.every((c) => typeof c === 'string')) {
         return { error: 'Select at least one category.' };
     }
-    if (!body.phone || typeof body.phone !== 'string') {
-        return { error: 'A WhatsApp phone number is required.' };
-    }
     const code = typeof body.countryCode === 'string' && body.countryCode.startsWith('+') ? body.countryCode : '+263';
-    const isVoice = body.phoneType === 'voice';
-    const fullPhone = isVoice ? (0, phone_js_1.normalizeVoicePhone)(body.phone) : (0, phone_js_1.toFullPhone)(code, body.phone);
-    if (fullPhone.length < (isVoice ? 3 : 10) || fullPhone.length > 15) {
+    const rawPhone = typeof body.phone === 'string' ? body.phone.trim() : '';
+    const emailInput = typeof body.email === 'string' ? body.email.trim() : '';
+    if (!rawPhone && !body.voicePhone && !emailInput) {
+        return { error: 'A contact phone number or email is required.' };
+    }
+    const digits = rawPhone.replace(/\D/g, '');
+    const isMobileZw = code === '+263' && /^7\d{8}$/.test(digits.slice(-9));
+    const isVoice = body.phoneType === 'voice' || (rawPhone !== '' && code === '+263' && !isMobileZw) || rawPhone === '';
+    const fullPhone = rawPhone
+        ? (isVoice ? (0, phone_js_1.normalizeVoicePhone)(rawPhone) : (0, phone_js_1.toFullPhone)(code, rawPhone))
+        : (body.voicePhone ? (0, phone_js_1.normalizeVoicePhone)(String(body.voicePhone).trim()) : '');
+    if (fullPhone && (fullPhone.length < (isVoice ? 3 : 10) || fullPhone.length > 15)) {
         return { error: 'That phone number looks invalid for the selected country code.' };
     }
     const validCityNames = new Set(zimbabwe_locations_js_1.zimbabweCities.map(c => c.name));
@@ -150,6 +156,7 @@ async function createListing(body, adapters) {
             edit_token: editToken,
             generate_site: generateSite === true,
             site_contact_email: typeof body.siteContactEmail === 'string' && body.siteContactEmail.trim() ? body.siteContactEmail.trim() : '',
+            email: emailInput || (typeof body.siteContactEmail === 'string' ? body.siteContactEmail.trim() : ''),
             verified: false,
             rating: 0,
             review_count: 0,
