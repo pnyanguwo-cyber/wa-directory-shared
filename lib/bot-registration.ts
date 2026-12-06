@@ -32,6 +32,7 @@ import { sendAdminNotice, pendingVerificationButtons, reviewRequestButtons, subm
 import { getApprovedCategories } from './approved-data.js'
 import { categoryDecision } from './category-match.js'
 import { toFullPhone, classifyPhone } from './phone.js'
+import { findCityLearned } from './learned.js'
 import { SITE_URL } from './site-url.js'
 import { requestTrial } from './trial-helpers.js'
 import { PLAN_CONFIG, TRIAL_PLAN_LABEL, formatUsd, type PlanType, type TrialStatus } from '../types/index.js'
@@ -232,6 +233,19 @@ function looksLikeWebsite(value: string): boolean {
   return /^[^\s]+\.[^\s]+$/.test(v)
 }
 
+/** Resolve a free-text city answer to a known Zimbabwe city (or the special
+ *  "remote"/nationwide marker). Returns null when the text cannot be matched
+ *  to a city, so the caller can re-prompt instead of storing a sentence. */
+async function resolveCityInput(value: string): Promise<string | null> {
+  const trimmed = value.trim()
+  const lower = trimmed.toLowerCase()
+  if (!trimmed) return null
+  if (lower === 'remote' || lower === '*' || lower === 'nationwide' || lower === 'whole country' || lower === 'online' || lower === 'countrywide') {
+    return 'remote'
+  }
+  return findCityLearned(trimmed)
+}
+
 /** One typed correction, e.g. `Name: Green World` or `edit City: Bulawayo`. */
 type ListingEdit = { fieldKey: string; label: string; value: string }
 
@@ -284,13 +298,25 @@ function buildListingFromFields(fields: any): any {
 }
 
 /** Apply a typed correction to the field set and the draft listing together. */
-async function saveListingEdit(phone: string, context: any, edit: ListingEdit) {
+async function saveListingEdit(phone: string, context: any, edit: ListingEdit): Promise<{ fields: any; listing: any; value: string } | null> {
   const fields = { ...(context.fields || {}) }
-  setFieldValue(fields, edit.fieldKey, edit.value)
-  if (edit.fieldKey === 'category') setFieldValue(fields, 'requested_category', edit.value)
+  let value = edit.value
+  if (edit.fieldKey === 'city') {
+    const resolved = await resolveCityInput(edit.value)
+    if (!resolved) {
+      await sendWhatsAppMessage(
+        phone,
+        `⚠️ I didn't recognise "${edit.value.trim().slice(0, 60)}" as a city or town.\n\nReply with a valid city or town, e.g. *Harare*, *Bulawayo*, *Chinhoyi*.`
+      )
+      return null
+    }
+    value = resolved
+  }
+  setFieldValue(fields, edit.fieldKey, value)
+  if (edit.fieldKey === 'category') setFieldValue(fields, 'requested_category', value)
   const listing = { ...(context.listing || {}), ...buildListingFromFields(fields) }
   await updateConversationContext(phone, { fields, listing })
-  return { fields, listing }
+  return { fields, listing, value }
 }
 
 function editConfirmation(edit: ListingEdit, nextStep: string): string {
@@ -374,12 +400,14 @@ async function handleOptionalCollection(phone: string, text: string, context: an
   // details" mid-way has their fix swallowed as, say, the website answer.
   const typedEdit = parseListingEdit(text)
   if (typedEdit) {
-    await saveListingEdit(phone, context, typedEdit)
+    const saved = await saveListingEdit(phone, context, typedEdit)
+    if (!saved) return
+    const appliedEdit = { ...typedEdit, value: saved.value }
     if (typedEdit.fieldKey === key) {
       await advanceOptional(phone, queue, index, context)
       return
     }
-    await sendWhatsAppMessage(phone, editConfirmation(typedEdit, item.prompt))
+    await sendWhatsAppMessage(phone, editConfirmation(appliedEdit, item.prompt))
     return
   }
   if (trimmed.toLowerCase() === 'edit' || trimmed === REGISTRATION_BUTTONS.edit) {
@@ -553,10 +581,12 @@ export async function handleRegistrationMessage(phone: string, text: string, con
     // Accept both "edit City: Bulawayo" and the plain "City: Bulawayo".
     const typedEdit = parseListingEdit(text)
     if (typedEdit) {
-      await saveListingEdit(phone, context, typedEdit)
+      const saved = await saveListingEdit(phone, context, typedEdit)
+      if (!saved) return
+      const appliedEdit = { ...typedEdit, value: saved.value }
       await sendWhatsAppMessage(
         phone,
-        editConfirmation(typedEdit, 'Type *proceed* when ready, or keep editing (e.g. `City: Bulawayo`).')
+        editConfirmation(appliedEdit, 'Type *proceed* when ready, or keep editing (e.g. `City: Bulawayo`).')
       )
       return
     }
@@ -603,6 +633,7 @@ export async function handleRegistrationMessage(phone: string, text: string, con
     const typedEdit = parseListingEdit(text)
     if (typedEdit) {
       const saved = await saveListingEdit(phone, context, typedEdit)
+      if (!saved) return
       const fresh = await getConversationState(phone)
       await showFinalReview(phone, { ...(fresh?.context || context), ...saved })
       return
@@ -755,10 +786,12 @@ async function handleFieldCollection(phone: string, text: string, context: any) 
   // the label is the question on screen — then it is simply the answer.
   const typedEdit = parseListingEdit(text)
   if (typedEdit && typedEdit.fieldKey !== currentFieldKey) {
-    await saveListingEdit(phone, context, typedEdit)
+    const saved = await saveListingEdit(phone, context, typedEdit)
+    if (!saved) return
+    const appliedEdit = { ...typedEdit, value: saved.value }
     await sendWhatsAppMessage(
       phone,
-      editConfirmation(typedEdit, getPromptForField(currentFieldKey || ''))
+      editConfirmation(appliedEdit, getPromptForField(currentFieldKey || ''))
     )
     return
   }
@@ -795,6 +828,17 @@ async function handleFieldCollection(phone: string, text: string, context: any) 
         setFieldValue(fields, 'requested_category', decision.requested)
         categoryNote = `📝 Noted: *${decision.requested}* is not a category yet - I've sent it to our team, who will confirm it.`
       }
+    }
+    if (currentFieldKey === 'city') {
+      const resolved = await resolveCityInput(text)
+      if (!resolved) {
+        await sendWhatsAppMessage(
+          phone,
+          `⚠️ I didn't recognise "${text.trim().slice(0, 60)}" as a city or town.\n\nReply with your city or town, e.g. *Harare*, *Bulawayo*, *Chinhoyi*.`
+        )
+        return
+      }
+      answer = resolved
     }
     setFieldValue(fields, currentFieldKey, answer)
     if (categoryNote) await sendWhatsAppMessage(phone, categoryNote)

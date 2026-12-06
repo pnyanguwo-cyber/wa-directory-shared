@@ -34,6 +34,7 @@ const admin_notice_js_1 = require("./admin-notice.js");
 const approved_data_js_1 = require("./approved-data.js");
 const category_match_js_1 = require("./category-match.js");
 const phone_js_1 = require("./phone.js");
+const learned_js_1 = require("./learned.js");
 const site_url_js_1 = require("./site-url.js");
 const trial_helpers_js_1 = require("./trial-helpers.js");
 const index_js_1 = require("../types/index.js");
@@ -207,6 +208,19 @@ function looksLikeWebsite(value) {
         return true;
     return /^[^\s]+\.[^\s]+$/.test(v);
 }
+/** Resolve a free-text city answer to a known Zimbabwe city (or the special
+ *  "remote"/nationwide marker). Returns null when the text cannot be matched
+ *  to a city, so the caller can re-prompt instead of storing a sentence. */
+async function resolveCityInput(value) {
+    const trimmed = value.trim();
+    const lower = trimmed.toLowerCase();
+    if (!trimmed)
+        return null;
+    if (lower === 'remote' || lower === '*' || lower === 'nationwide' || lower === 'whole country' || lower === 'online' || lower === 'countrywide') {
+        return 'remote';
+    }
+    return (0, learned_js_1.findCityLearned)(trimmed);
+}
 /**
  * Map what the owner typed before the colon onto a listing field. Owners type
  * the label in their own words, so the match is by keyword rather than an
@@ -268,12 +282,21 @@ function buildListingFromFields(fields) {
 /** Apply a typed correction to the field set and the draft listing together. */
 async function saveListingEdit(phone, context, edit) {
     const fields = { ...(context.fields || {}) };
-    setFieldValue(fields, edit.fieldKey, edit.value);
+    let value = edit.value;
+    if (edit.fieldKey === 'city') {
+        const resolved = await resolveCityInput(edit.value);
+        if (!resolved) {
+            await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, `⚠️ I didn't recognise "${edit.value.trim().slice(0, 60)}" as a city or town.\n\nReply with a valid city or town, e.g. *Harare*, *Bulawayo*, *Chinhoyi*.`);
+            return null;
+        }
+        value = resolved;
+    }
+    setFieldValue(fields, edit.fieldKey, value);
     if (edit.fieldKey === 'category')
-        setFieldValue(fields, 'requested_category', edit.value);
+        setFieldValue(fields, 'requested_category', value);
     const listing = { ...(context.listing || {}), ...buildListingFromFields(fields) };
     await (0, bot_state_js_1.updateConversationContext)(phone, { fields, listing });
-    return { fields, listing };
+    return { fields, listing, value };
 }
 function editConfirmation(edit, nextStep) {
     return `✅ Updated *${edit.label}* to: ${edit.value}\n\n${nextStep}`;
@@ -344,12 +367,15 @@ async function handleOptionalCollection(phone, text, context) {
     // details" mid-way has their fix swallowed as, say, the website answer.
     const typedEdit = parseListingEdit(text);
     if (typedEdit) {
-        await saveListingEdit(phone, context, typedEdit);
+        const saved = await saveListingEdit(phone, context, typedEdit);
+        if (!saved)
+            return;
+        const appliedEdit = { ...typedEdit, value: saved.value };
         if (typedEdit.fieldKey === key) {
             await advanceOptional(phone, queue, index, context);
             return;
         }
-        await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, editConfirmation(typedEdit, item.prompt));
+        await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, editConfirmation(appliedEdit, item.prompt));
         return;
     }
     if (trimmed.toLowerCase() === 'edit' || trimmed === exports.REGISTRATION_BUTTONS.edit) {
@@ -483,8 +509,11 @@ async function handleRegistrationMessage(phone, text, context) {
         // Accept both "edit City: Bulawayo" and the plain "City: Bulawayo".
         const typedEdit = parseListingEdit(text);
         if (typedEdit) {
-            await saveListingEdit(phone, context, typedEdit);
-            await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, editConfirmation(typedEdit, 'Type *proceed* when ready, or keep editing (e.g. `City: Bulawayo`).'));
+            const saved = await saveListingEdit(phone, context, typedEdit);
+            if (!saved)
+                return;
+            const appliedEdit = { ...typedEdit, value: saved.value };
+            await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, editConfirmation(appliedEdit, 'Type *proceed* when ready, or keep editing (e.g. `City: Bulawayo`).'));
             return;
         }
         await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, `Type *proceed* to review your listing, or change a detail by typing it (e.g. \`City: Bulawayo\`).`);
@@ -518,6 +547,8 @@ async function handleRegistrationMessage(phone, text, context) {
         const typedEdit = parseListingEdit(text);
         if (typedEdit) {
             const saved = await saveListingEdit(phone, context, typedEdit);
+            if (!saved)
+                return;
             const fresh = await (0, bot_state_js_1.getConversationState)(phone);
             await showFinalReview(phone, { ...(fresh?.context || context), ...saved });
             return;
@@ -649,8 +680,11 @@ async function handleFieldCollection(phone, text, context) {
     // the label is the question on screen — then it is simply the answer.
     const typedEdit = parseListingEdit(text);
     if (typedEdit && typedEdit.fieldKey !== currentFieldKey) {
-        await saveListingEdit(phone, context, typedEdit);
-        await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, editConfirmation(typedEdit, getPromptForField(currentFieldKey || '')));
+        const saved = await saveListingEdit(phone, context, typedEdit);
+        if (!saved)
+            return;
+        const appliedEdit = { ...typedEdit, value: saved.value };
+        await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, editConfirmation(appliedEdit, getPromptForField(currentFieldKey || '')));
         return;
     }
     if (currentFieldKey) {
@@ -681,6 +715,14 @@ async function handleFieldCollection(phone, text, context) {
                 setFieldValue(fields, 'requested_category', decision.requested);
                 categoryNote = `📝 Noted: *${decision.requested}* is not a category yet - I've sent it to our team, who will confirm it.`;
             }
+        }
+        if (currentFieldKey === 'city') {
+            const resolved = await resolveCityInput(text);
+            if (!resolved) {
+                await (0, whatsapp_js_1.sendWhatsAppMessage)(phone, `⚠️ I didn't recognise "${text.trim().slice(0, 60)}" as a city or town.\n\nReply with your city or town, e.g. *Harare*, *Bulawayo*, *Chinhoyi*.`);
+                return;
+            }
+            answer = resolved;
         }
         setFieldValue(fields, currentFieldKey, answer);
         if (categoryNote)
